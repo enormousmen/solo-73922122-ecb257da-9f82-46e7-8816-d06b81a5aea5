@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设备台账 · 预备语句换连接演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>设备台账 · 事务池预备语句演练</h1>
+    </div>
+    <div class="topbar-meta">
+      <span id="conn-badge" class="badge">加载中…</span>
+      <button id="refresh-all" class="btn ghost" type="button">刷新状态</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel connections">
+      <h2>共享物理连接 <span class="hint">共 2 条 · 每条最多 {{ max_prepared }} 条预备语句</span></h2>
+      <div class="slot-grid">
+        <article class="slot" data-slot="1">
+          <div class="slot-head">
+            <span class="slot-name">物理连接 #1</span>
+            <span class="slot-state" data-role="state">—</span>
+          </div>
+          <dl class="slot-facts">
+            <dt>后端 PID</dt><dd data-role="pid">—</dd>
+            <dt>预备语句</dt><dd data-role="prepared">—</dd>
+            <dt>最近重连</dt><dd data-role="reconnect">—</dd>
+          </dl>
+          <div class="slot-actions">
+            <button class="btn" type="button" data-action="reconnect" data-slot="1">重连空闲连接</button>
+            <button class="btn ghost" type="button" data-action="reconnect-fail" data-slot="1">模拟失败</button>
+          </div>
+        </article>
+        <article class="slot" data-slot="2">
+          <div class="slot-head">
+            <span class="slot-name">物理连接 #2</span>
+            <span class="slot-state" data-role="state">—</span>
+          </div>
+          <dl class="slot-facts">
+            <dt>后端 PID</dt><dd data-role="pid">—</dd>
+            <dt>预备语句</dt><dd data-role="prepared">—</dd>
+            <dt>最近重连</dt><dd data-role="reconnect">—</dd>
+          </dl>
+          <div class="slot-actions">
+            <button class="btn" type="button" data-action="reconnect" data-slot="2">重连空闲连接</button>
+            <button class="btn ghost" type="button" data-action="reconnect-fail" data-slot="2">模拟失败</button>
+          </div>
+        </article>
+      </div>
+      <p class="note">重连只允许在连接空闲时进行；新连接会清空该物理连接上的预备语句，
+        逻辑会话的登记不受影响。</p>
+    </section>
+
+    <section class="panel session-panel">
+      <h2>逻辑会话 <span class="hint">会话不占用物理连接</span></h2>
+      <div class="row">
+        <label class="grow">会话标识（可留空自动生成）
+          <input id="session-id" type="text" placeholder="例如 drill-a" list="session-list" autocomplete="off">
+          <datalist id="session-list"></datalist>
+        </label>
+        <button id="create-session" class="btn primary" type="button">开启逻辑会话</button>
+        <button id="switch-session" class="btn" type="button">切回已有会话</button>
+      </div>
+      <div id="session-empty" class="empty">尚未开启会话。开启后即可登记查询名。</div>
+      <div id="session-body" class="hidden">
+        <div class="session-meta">
+          <span>会话 <code id="session-label">—</code></span>
+          <span>改绑版本 <code id="session-revision">0</code></span>
+          <span>已受理 <code id="session-accepted">0</code></span>
+          <button id="close-session" class="btn ghost danger" type="button">结束会话</button>
+        </div>
+
+        <h3>登记查询名</h3>
+        <form id="bind-form" class="row">
+          <label class="grow">查询名
+            <input id="bind-name" type="text" list="name-list" placeholder="例如 资产查询" required>
+            <datalist id="name-list"></datalist>
+          </label>
+          <label class="grow">预置查询
+            <select id="bind-query">
+              {% for q in queries %}
+              <option value="{{ q.id }}">{{ q.label }}（{{ q.param_label }}）</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button class="btn" type="submit">登记 / 改绑</button>
+        </form>
+        <p class="note">同名覆盖即改绑；不同会话可以给同一个名字绑定不同查询。</p>
+
+        <table class="bindings">
+          <thead>
+            <tr><th>查询名</th><th>绑定查询</th><th>版本</th><th>登记时间</th><th></th></tr>
+          </thead>
+          <tbody id="binding-rows">
+            <tr><td colspan="5" class="empty">还没有登记</td></tr>
+          </tbody>
+        </table>
+
+        <h3>执行</h3>
+        <form id="exec-form" class="row">
+          <label class="grow">查询名
+            <input id="exec-name" type="text" list="name-list" placeholder="须先在当前会话登记" required>
+          </label>
+          <label>整数参数
+            <input id="exec-param" type="text" inputmode="numeric" placeholder="例如 10001" required>
+          </label>
+          <label>物理连接
+            <select id="exec-slot">
+              <option value="auto">任选（空闲优先）</option>
+              <option value="1">#1</option>
+              <option value="2">#2</option>
+            </select>
+          </label>
+          <button class="btn primary" type="submit">执行</button>
+        </form>
+        <p class="note">参数按十进制整数解析；空白或小数会被拒绝。请求受理时冻结当时的绑定。</p>
+      </div>
+    </section>
+
+    <section class="panel result-panel">
+      <h2>执行结果</h2>
+      <div id="result-empty" class="empty">执行一次查询后显示结果、后端 PID 和是否做了 PREPARE。</div>
+      <div id="result-body" class="hidden">
+        <div class="result-meta">
+          <span class="tag" data-role="slot">—</span>
+          <span class="tag" data-role="pid">—</span>
+          <span class="tag" data-role="prepare">—</span>
+          <span class="tag" data-role="elapsed">—</span>
+          <span class="tag" data-role="revision">—</span>
+        </div>
+        <div id="result-note" class="result-note hidden"></div>
+        <div class="table-wrap">
+          <table id="result-table">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="error-box" class="error hidden" role="alert"></div>
+    </section>
+  </main>
+
+  <script>
+    window.QUERIES = {{ queries | tojson }};
+    window.MAX_PREPARED = {{ max_prepared }};
+  </script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
