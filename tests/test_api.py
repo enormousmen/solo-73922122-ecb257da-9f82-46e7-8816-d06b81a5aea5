@@ -1,5 +1,9 @@
 """HTTP 层测试：整数参数校验、404、重连、会话隔离。"""
 
+import threading
+
+from fakes import FakeFactory, ProbeThenDropConn
+
 
 def _session(client, sid):
     resp = client.post("/api/sessions", json={"id": sid})
@@ -159,3 +163,103 @@ def test_json_keeps_chinese_readable(client):
     raw = client.get("/api/state").get_data(as_text=True)
     assert "按资产号查设备" in raw
     assert "\\u6309" not in raw
+
+
+def test_reconnect_candidate_drop_returns_502_not_500(client, app):
+    """候选连接初次探测后掉线：接口给可重试的 502，旧槽位台账仍可查。"""
+    pool = app.extensions["pool"]
+    sid = _session(client, "drop-after-probe")
+    _bind(client, sid, "资产", "asset")
+    before = _exec(client, sid, "资产", "10001", 1).get_json()
+    old_pid = before["backend_pid"]
+
+    pool._connect_fn = FakeFactory([ProbeThenDropConn(9999)])
+    resp = client.post("/api/connections/1/reconnect", json={})
+    assert resp.status_code == 502  # 不再是 500 内部错误
+    body = resp.get_json()
+    assert body["ok"] is False
+    assert body["error"]["code"] == "reconnect_failed"
+    assert "可重试" in body["error"]["message"] + body["error"].get("detail", "")
+
+    # 原槽位仍连通、仍是原 PID，台账查询继续可用
+    slot1 = client.get("/api/state").get_json()["slots"][0]
+    assert slot1["connected"] is True
+    assert slot1["pid"] == old_pid
+    again = _exec(client, sid, "资产", "10001", 1)
+    assert again.status_code == 200
+    assert again.get_json()["backend_pid"] == old_pid
+    # 另一槽位完全不受影响
+    other = _exec(client, sid, "资产", "10001", 2)
+    assert other.status_code == 200
+
+
+def test_retry_succeeds_after_drop_and_new_cache_is_empty(client, app):
+    """掉线后重试成功：新 PID 生效，预备语句重新创建，会话登记不变。"""
+    pool = app.extensions["pool"]
+    sid = _session(client, "retry-after-drop")
+    # 重连后槽位换成 FakeConn，其 EXECUTE 固定回资产查询的那一行
+    _bind(client, sid, "资产", "asset")
+    before = _exec(client, sid, "资产", "10001", 1).get_json()
+
+    from fakes import FakeConn
+
+    pool._connect_fn = FakeFactory([ProbeThenDropConn(8888), FakeConn(7777)])
+    failed = client.post("/api/connections/1/reconnect", json={})
+    assert failed.status_code == 502
+    ok = client.post("/api/connections/1/reconnect", json={})
+    assert ok.status_code == 200
+    new_pid = ok.get_json()["reconnect"]["new_pid"]
+
+    # 会话登记未受影响，无需重新绑定即可查询；新连接从空缓存开始
+    after = _exec(client, sid, "资产", "10001", 1)
+    payload = after.get_json()
+    assert after.status_code == 200
+    assert payload["backend_pid"] == new_pid != before["backend_pid"]
+    assert payload["did_prepare"] is True
+    assert payload["row_count"] == before["row_count"]
+
+
+def test_state_and_healthz_available_during_reconnect_wait(client, app):
+    """候选连接等待数据库应答时，状态与健康检查仍可返回，另一槽位照常查询。"""
+    pool = app.extensions["pool"]
+    from fakes import FakeConn
+
+    gate = threading.Event()
+    stuck = FakeConn(5555)
+    stuck.block_on_probe = gate
+    pool._connect_fn = FakeFactory([stuck])
+
+    done = threading.Event()
+    box = {}
+
+    def do_reconnect():
+        resp = client.post("/api/connections/1/reconnect", json={})
+        box["status"] = resp.status_code
+        box["body"] = resp.get_json()
+        done.set()
+
+    t = threading.Thread(target=do_reconnect)
+    t.start()
+    assert stuck.probe_entered.wait(2.0)
+
+    # 重连在途：状态接口与健康检查都能立即返回
+    state = client.get("/api/state")
+    assert state.status_code == 200
+    slots = state.get_json()["slots"]
+    assert slots[0]["busy"] is True
+    assert slots[1]["connected"] is True
+
+    health = client.get("/healthz")
+    assert health.status_code == 200
+    assert health.get_json()["ok"] is True
+
+    sid = _session(client, "during-reconnect")
+    _bind(client, sid, "资产", "asset")
+    other = _exec(client, sid, "资产", "10001", 2)
+    assert other.status_code == 200
+
+    gate.set()
+    assert done.wait(2.0)
+    assert box["status"] == 200
+    assert box["body"]["reconnect"]["new_pid"] == 5555
+    t.join()

@@ -83,21 +83,30 @@ class PhysicalSlot:
     last_error: str | None = None
 
     def snapshot(self) -> dict:
+        # 与 _attach 使用同一把状态锁：刷新状态时要么看到旧物理连接的
+        # 完整身份，要么看到新物理连接的完整身份，不会出现连通状态、PID、
+        # 连接代次与预备语句清单分属两条物理连接的混合快照。
         with self.cache_lock:
             prepared = list(self.prepared.keys())
-        busy = self.lease.locked()
+            connected = self.conn is not None and not bool(self.conn.closed)
+            pid = self.pid
+            generation = self.generation
+            busy = self.lease.locked()
+            connected_at = self.connected_at
+            last_reconnect = self.last_reconnect
+            last_error = self.last_error
         return {
             "slot": self.slot,
-            "connected": self.conn is not None and not bool(self.conn.closed),
-            "pid": self.pid,
+            "connected": connected,
+            "pid": pid,
             "busy": busy,
-            "generation": self.generation,
+            "generation": generation,
             "prepared": prepared,
             "prepared_count": len(prepared),
             "max_prepared": MAX_PREPARED_PER_CONNECTION,
-            "connected_at": self.connected_at,
-            "last_reconnect": self.last_reconnect,
-            "last_error": self.last_error,
+            "connected_at": connected_at,
+            "last_reconnect": last_reconnect,
+            "last_error": last_error,
         }
 
 
@@ -131,14 +140,24 @@ class ConnectionPool:
             application_name=f"ledger-drill-{threading.get_ident()}",
         )
 
-    def _attach(self, slot: PhysicalSlot, conn: psycopg.Connection) -> None:
-        pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
-        slot.conn = conn
-        slot.pid = pid
-        slot.generation += 1
-        slot.connected_at = _now()
-        slot.last_error = None
+    def _probe_pid(self, conn: psycopg.Connection) -> int:
+        """对候选连接做一次数据库应答探测并取后端 PID。"""
+        return conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+
+    def _attach(self, slot: PhysicalSlot, conn: psycopg.Connection, pid: int) -> None:
+        """把一条已通过探测的候选连接原子地装到槽位上。
+
+        本方法只做内存状态切换，不再访问数据库：调用方必须在切换前完成
+        全部探测并把后端 PID 一并传入。这样切换瞬间不会再因候选掉线而
+        抛错，也保证连通状态、PID、连接代次和预备语句清单在同一把锁内
+        一起翻到新连接。新连接从空的预备语句缓存开始。
+        """
         with slot.cache_lock:
+            slot.conn = conn
+            slot.pid = pid
+            slot.generation += 1
+            slot.connected_at = _now()
+            slot.last_error = None
             slot.prepared.clear()
 
     def _connect_all(self) -> None:
@@ -146,7 +165,8 @@ class ConnectionPool:
             for attempt in range(1, 31):
                 try:
                     conn = self._connect_fn()
-                    self._attach(slot, conn)
+                    pid = self._probe_pid(conn)
+                    self._attach(slot, conn, pid)
                     log.info("slot %d connected, backend pid=%s", slot.slot, slot.pid)
                     break
                 except psycopg.Error as exc:
@@ -335,20 +355,30 @@ class ConnectionPool:
     # ---- reconnect -----------------------------------------------------------
     def reconnect(self, slot: int, *, simulate_failure: bool = False) -> dict:
         pslot = self._slot(slot)
+        # 只允许重连空闲槽位；已借出（查询进行中）时沿用占用提示，
+        # 让正在执行的查询先完成。
         if not pslot.lease.acquire(blocking=False):
             raise ConnectionBusy(f"物理连接 #{slot} 正在使用中，只能重连空闲连接")
         try:
             old_pid = pslot.pid
             old_conn = pslot.conn
             candidate = None
+            new_pid = None
             try:
                 if simulate_failure:
                     raise PoolError(
                         "演练：模拟重连失败",
                         detail="未建立新连接，旧连接与登记保持不变",
                     )
+                # 第一步：建立候选连接并做初次探测。
                 candidate = self._connect_fn()
-                candidate.execute("SELECT pg_backend_pid()").fetchone()
+                new_pid = self._probe_pid(candidate)
+                # 第二步：候选连接等待数据库应答期间可能掉线，切换前再
+                # 探测一次确认仍然可用。两步都在关闭旧连接之前完成，
+                # 失败时候选被释放、旧连接原封不动，可直接重试。
+                confirm_pid = self._probe_pid(candidate)
+                if confirm_pid != new_pid:
+                    new_pid = confirm_pid
             except PoolError:
                 if candidate is not None:
                     _safe_close(candidate, pslot.slot)
@@ -360,29 +390,40 @@ class ConnectionPool:
                     "message": "重连失败（演练注入）",
                     "detail": "旧连接保持可用，逻辑会话登记未受影响，可直接重试",
                 }
-                pslot.last_reconnect = result
+                with pslot.cache_lock:
+                    pslot.last_reconnect = result
                 raise ReconnectFailed(result["message"], detail=result["detail"])
             except Exception as exc:
+                # 准备新连接过程中收到断线等任何错误：释放候选连接，
+                # 不动旧连接（原 PID 与已有预备语句继续可用），提示可重试。
                 if candidate is not None:
                     _safe_close(candidate, pslot.slot)
-                pslot.last_error = f"{type(exc).__name__}: {exc}"
+                error_text = f"{type(exc).__name__}: {exc}"
                 result = {
                     "ok": False,
                     "slot": slot,
                     "old_pid": old_pid,
                     "new_pid": None,
-                    "message": "重连失败",
-                    "detail": f"{type(exc).__name__}: {exc}。旧连接保持可用，登记未受影响，可重试",
+                    "message": "重连失败：新连接未通过探测，可重试",
+                    "detail": (
+                        f"{error_text}。候选连接已释放，旧连接保持可用，"
+                        "逻辑会话登记未受影响，请稍后重试"
+                    ),
                 }
-                pslot.last_reconnect = result
+                with pslot.cache_lock:
+                    pslot.last_error = error_text
+                    pslot.last_reconnect = result
+                log.warning("slot %d reconnect candidate failed: %s", slot, exc)
                 raise ReconnectFailed(
                     result["message"], detail=result["detail"]
                 ) from exc
 
-            # 成功后才切换：旧连接关闭，缓存清零（新物理连接的预备语句为空）。
+            # 候选已确认可用，才进行切换：_attach 只做内存原子切换，
+            # 随后关闭旧连接。健康连接的 PID、代次、预备语句清单在
+            # 同一把锁内一起翻到新物理连接；新连接从空缓存开始。
+            self._attach(pslot, candidate, pid=new_pid)
             if old_conn is not None:
                 _safe_close(old_conn, pslot.slot)
-            self._attach(pslot, candidate)
             result = {
                 "ok": True,
                 "slot": slot,
@@ -391,7 +432,8 @@ class ConnectionPool:
                 "message": f"重连成功：PID {old_pid} → {pslot.pid}",
                 "detail": "原逻辑会话仍可查询；本条连接的预备语句需重新创建",
             }
-            pslot.last_reconnect = result
+            with pslot.cache_lock:
+                pslot.last_reconnect = result
             log.info("slot %d reconnected %s -> %s", slot, old_pid, pslot.pid)
             return result
         finally:
